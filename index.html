@@ -1,0 +1,335 @@
+import React, { useState, useMemo, useEffect } from 'react';
+import { 
+  LayoutDashboard, Briefcase, Receipt, Plus, CheckCircle2, AlertCircle, 
+  Clock, UserCheck, Download, Filter, ArrowUpRight, ArrowDownRight, 
+  DollarSign, BarChart3, ChevronRight, Layers, PieChart, CalendarDays, Search,
+  FileSpreadsheet, FileType, Trash2
+} from 'lucide-react';
+
+// Firebase SDK Imports
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, collection, doc, onSnapshot, addDoc, updateDoc, deleteDoc } from 'firebase/firestore';
+
+// --- Firebase 초기화 설정 ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'rubidcom-admin-final';
+
+const App = () => {
+  const [activeTab, setActiveTab] = useState('dashboard');
+  const [user, setUser] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [showExportMenu, setShowExportMenu] = useState(false);
+
+  // 데이터 상태
+  const [projects, setProjects] = useState([]);
+  const [transactions, setTransactions] = useState([]);
+
+  // 입력 폼 상태
+  const [financeForm, setFinanceForm] = useState({
+    date: new Date().toISOString().split('T')[0],
+    type: '매출',
+    client: '',
+    item: '',
+    supply: '',
+    proof: '전자세금계산서'
+  });
+
+  // --- 1. 인증 로직 ---
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (err) {
+        console.error("인증 오류:", err);
+      }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, (currUser) => {
+      setUser(currUser);
+      if (currUser) setLoading(false);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // --- 2. 데이터 실시간 수신 ---
+  useEffect(() => {
+    if (!user) return;
+
+    const projectsCol = collection(db, 'artifacts', appId, 'public', 'data', 'projects');
+    const unsubscribeProjects = onSnapshot(projectsCol, (snapshot) => {
+      const projectsData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      setProjects(projectsData);
+    }, (err) => console.error("프로젝트 로딩 오류:", err));
+
+    const transactionsCol = collection(db, 'artifacts', appId, 'public', 'data', 'transactions');
+    const unsubscribeTransactions = onSnapshot(transactionsCol, (snapshot) => {
+      const transData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      setTransactions(transData);
+    }, (err) => console.error("거래 내역 로딩 오류:", err));
+
+    return () => {
+      unsubscribeProjects();
+      unsubscribeTransactions();
+    };
+  }, [user]);
+
+  // --- 3. 데이터 조작 (삭제/추가) ---
+  const handleDeleteTransaction = async (id) => {
+    if (!user) return;
+    const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'transactions', id);
+    await deleteDoc(docRef);
+  };
+
+  const handleDeleteProject = async (id) => {
+    if (!user) return;
+    const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'projects', id);
+    await deleteDoc(docRef);
+  };
+
+  const handleProjectInvoice = async (projectId) => {
+    if (!user) return;
+    const project = projects.find(p => p.id === projectId);
+    if (!project || project.status === '청구완료') return;
+
+    const projectRef = doc(db, 'artifacts', appId, 'public', 'data', 'projects', projectId);
+    await updateDoc(projectRef, { status: '청구완료', progress: 100 });
+
+    const transactionsCol = collection(db, 'artifacts', appId, 'public', 'data', 'transactions');
+    await addDoc(transactionsCol, {
+      date: new Date().toISOString().split('T')[0],
+      type: '매출',
+      client: project.client,
+      item: `[정산완료] ${project.title}`,
+      supply: project.budget,
+      vat: Math.floor(project.budget * 0.1),
+      tax33: 0,
+      total: Math.floor(project.budget * 1.1),
+      proof: '전자세금계산서',
+      createdAt: new Date().toISOString()
+    });
+  };
+
+  const addTransaction = async (e) => {
+    e.preventDefault();
+    if (!user) return;
+    const amt = parseInt(financeForm.supply || "0");
+    let vat = 0, tax33 = 0, total = 0;
+    
+    if (financeForm.type === '매출' || financeForm.type === '매입(사업자)') {
+      vat = Math.floor(amt * 0.1);
+      total = amt + vat;
+    } else if (financeForm.type === '매입(프리랜서)') {
+      tax33 = Math.floor(amt * 0.033);
+      total = amt - tax33;
+    }
+
+    const transactionsCol = collection(db, 'artifacts', appId, 'public', 'data', 'transactions');
+    await addDoc(transactionsCol, { ...financeForm, supply: amt, vat, tax33, total, createdAt: new Date().toISOString() });
+    setFinanceForm({ ...financeForm, client: '', item: '', supply: '' });
+  };
+
+  // --- 4. 내보내기 로직 ---
+  const exportToCSV = () => {
+    if (transactions.length === 0) return;
+    const headers = ["일자", "구분", "거래처", "내역", "공급가액", "세금", "합계"];
+    const rows = transactions.map(t => [t.date, t.type, t.client, t.item, t.supply, t.type === '매입(프리랜서)' ? t.tax33 : t.vat, t.total]);
+    const csvContent = "\uFEFF" + [headers, ...rows].map(e => e.join(",")).join("\n");
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `루비드컴_내역_${new Date().toISOString().split('T')[0]}.csv`;
+    link.click();
+    setShowExportMenu(false);
+  };
+
+  // --- 5. 통계 요약 ---
+  const summary = useMemo(() => {
+    const sales = transactions.filter(t => t.type === '매출').reduce((acc, curr) => acc + curr.supply, 0);
+    const costs = transactions.filter(t => t.type !== '매출').reduce((acc, curr) => acc + curr.supply, 0);
+    const withholdingTax = transactions.filter(t => t.type === '매입(프리랜서)').reduce((acc, curr) => acc + curr.tax33, 0);
+    const salesVat = transactions.filter(t => t.type === '매출').reduce((acc, curr) => acc + curr.vat, 0);
+    const costsVat = transactions.filter(t => t.type === '매입(사업자)').reduce((acc, curr) => acc + curr.vat, 0);
+    
+    return {
+      totalSales: sales, totalCosts: costs, netProfit: sales - costs,
+      estimatedVat: salesVat - costsVat, withholdingTax,
+      activeProjects: projects.filter(p => p.status !== '청구완료').length
+    };
+  }, [transactions, projects]);
+
+  if (loading) return <div className="min-h-screen flex items-center justify-center bg-slate-50 font-black text-indigo-600 animate-pulse">루비드컴 시스템 연결 중...</div>;
+
+  return (
+    <div className="min-h-screen bg-[#F8FAFC] font-sans text-slate-900 flex flex-col md:flex-row overflow-hidden">
+      <style>{`@media print { aside, .no-print { display: none !important; } main { padding: 0 !important; overflow: visible !important; height: auto !important; } body { background: white !important; } table { font-size: 10px !important; } }`}</style>
+      
+      {/* 사이드바 (내비게이션) */}
+      <aside className="w-full md:w-72 bg-slate-900 text-white p-6 shrink-0 flex flex-col z-20 shadow-2xl no-print">
+        <div className="flex items-center gap-3 mb-10 px-2">
+          <div className="bg-indigo-500 p-2 rounded-xl text-white shadow-lg"><Layers size={22} /></div>
+          <div>
+            <span className="font-black text-xl tracking-tight block leading-none">RUBIDCOM</span>
+            <span className="text-[10px] text-slate-400 font-bold uppercase tracking-widest mt-1 block">Integrated Admin</span>
+          </div>
+        </div>
+        <nav className="space-y-1 flex-1">
+          <NavItem icon={<BarChart3 size={18}/>} label="대시보드" active={activeTab === 'dashboard'} onClick={() => setActiveTab('dashboard')} />
+          <NavItem icon={<Briefcase size={18}/>} label="캠페인 관리" active={activeTab === 'projects'} onClick={() => setActiveTab('projects')} />
+          <NavItem icon={<Receipt size={18}/>} label="회계 장부" active={activeTab === 'finance'} onClick={() => setActiveTab('finance')} />
+          <NavItem icon={<UserCheck size={18}/>} label="원천세(3.3%)" active={activeTab === 'tax'} onClick={() => setActiveTab('tax')} />
+        </nav>
+      </aside>
+
+      <main className="flex-1 overflow-y-auto h-screen relative">
+        <div className="max-w-6xl mx-auto p-4 md:p-10 pb-24">
+          <header className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 mb-10">
+            <h1 className="text-3xl font-black text-slate-900 tracking-tight uppercase">
+              {activeTab === 'dashboard' ? "Management Status" : activeTab === 'projects' ? "Campaign List" : activeTab === 'finance' ? "Ledger" : "Tax Report"}
+            </h1>
+            <div className="relative no-print">
+              <button onClick={() => setShowExportMenu(!showExportMenu)} className="px-4 py-2.5 bg-indigo-600 text-white rounded-xl font-bold text-sm shadow-lg hover:bg-indigo-700 flex items-center gap-2 transition-all">
+                <Download size={16}/> 자료 내보내기
+              </button>
+              {showExportMenu && (
+                <div className="absolute right-0 mt-2 w-48 bg-white rounded-2xl shadow-2xl border border-slate-100 z-50 overflow-hidden py-1">
+                  <button onClick={exportToCSV} className="w-full flex items-center gap-3 px-4 py-3 text-xs font-bold text-slate-700 hover:bg-slate-50 border-b border-slate-50"><FileSpreadsheet size={16} className="text-emerald-500" /> 엑셀(CSV) 다운로드</button>
+                  <button onClick={() => window.print()} className="w-full flex items-center gap-3 px-4 py-3 text-xs font-bold text-slate-700 hover:bg-slate-50"><FileType size={16} className="text-rose-500" /> PDF 보고서 인쇄</button>
+                </div>
+              )}
+            </div>
+          </header>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 mb-10">
+            <StatBox title="총 매출 (세전)" value={summary.totalSales} icon={<ArrowUpRight size={20} />} color="indigo" />
+            <StatBox title="지출/외주비" value={summary.totalCosts} icon={<ArrowDownRight size={20} />} color="rose" />
+            <StatBox title="예상 순이익" value={summary.netProfit} icon={<DollarSign size={20} />} color="emerald" highlight />
+            <StatBox title="납부대기 세금" value={summary.estimatedVat + summary.withholdingTax} icon={<AlertCircle size={20} />} color="amber" />
+          </div>
+
+          {/* 탭별 콘텐츠 */}
+          {activeTab === 'dashboard' && (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-8 animate-in fade-in duration-500">
+              <div className="bg-white p-8 rounded-3xl border border-slate-200 shadow-sm">
+                <h3 className="font-black text-lg mb-6 flex items-center justify-between">진행 프로젝트 <span className="text-xs bg-indigo-50 text-indigo-600 px-2 py-1 rounded-lg">{summary.activeProjects}</span></h3>
+                <div className="space-y-4">
+                  {projects.filter(p => p.status !== '청구완료').map(p => (
+                    <div key={p.id} className="p-4 bg-slate-50 rounded-2xl flex justify-between items-center group transition-all hover:bg-white hover:shadow-md">
+                      <div><div className="font-bold text-slate-800">{p.title}</div><div className="text-[10px] text-slate-400 font-bold uppercase">{p.client}</div></div>
+                      <button onClick={() => handleDeleteProject(p.id)} className="opacity-0 group-hover:opacity-100 p-1 text-rose-300 hover:text-rose-600 no-print transition-all"><Trash2 size={16}/></button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+              <div className="bg-white p-8 rounded-3xl border border-slate-200 shadow-sm">
+                <h3 className="font-black text-lg mb-6">최근 자금 흐름</h3>
+                <div className="space-y-4">
+                  {transactions.slice(-5).reverse().map(t => (
+                    <div key={t.id} className="flex items-center justify-between pb-3 border-b border-slate-50 last:border-0 group">
+                      <div className="flex items-center gap-3">
+                        <div className={`p-2 rounded-xl ${t.type === '매출' ? 'bg-emerald-50 text-emerald-600' : 'bg-rose-50 text-rose-600'}`}><ArrowUpRight size={14}/></div>
+                        <div><div className="text-xs font-bold text-slate-800">{t.client}</div><div className="text-[10px] text-slate-400">{t.date}</div></div>
+                      </div>
+                      <div className="flex items-center gap-4">
+                        <div className={`text-sm font-black ${t.type === '매출' ? 'text-emerald-600' : 'text-slate-900'}`}>{t.total.toLocaleString()}</div>
+                        <button onClick={() => handleDeleteTransaction(t.id)} className="opacity-0 group-hover:opacity-100 p-1 text-slate-300 hover:text-rose-600 no-print transition-all"><Trash2 size={14}/></button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {activeTab === 'projects' && (
+            <div className="bg-white rounded-[2rem] border border-slate-200 shadow-sm overflow-hidden animate-in fade-in">
+              <table className="w-full text-left">
+                <thead className="bg-slate-50 text-[11px] font-black text-slate-400 uppercase tracking-widest border-b border-slate-100">
+                  <tr><th className="px-8 py-5">캠페인 상세</th><th className="px-6 py-5 text-right">예산</th><th className="px-6 py-5">상태</th><th className="px-6 py-5 text-center no-print">작업</th></tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {projects.map(p => (
+                    <tr key={p.id} className="group hover:bg-slate-50/50 transition-colors">
+                      <td className="px-8 py-6"><div className="font-bold text-slate-900">{p.title}</div><div className="text-xs text-slate-400">{p.client}</div></td>
+                      <td className="px-6 py-6 text-right font-black text-slate-700">{p.budget.toLocaleString()}원</td>
+                      <td className="px-6 py-6"><span className={`px-3 py-1 rounded-full text-[10px] font-black ${p.status === '청구완료' ? 'bg-indigo-600 text-white shadow-md' : 'bg-slate-100 text-slate-500'}`}>{p.status}</span></td>
+                      <td className="px-6 py-6 text-center no-print">
+                        <div className="flex items-center justify-center gap-2">
+                          {p.status !== '청구완료' && <button onClick={() => handleProjectInvoice(p.id)} className="text-xs font-black bg-white border border-indigo-200 text-indigo-600 px-4 py-2 rounded-xl hover:bg-indigo-600 hover:text-white transition-all">정산등록</button>}
+                          <button onClick={() => handleDeleteProject(p.id)} className="p-2 text-slate-200 hover:text-rose-600 transition-all"><Trash2 size={18}/></button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {activeTab === 'finance' && (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 animate-in fade-in">
+              <div className="lg:col-span-4 no-print">
+                <div className="bg-white p-8 rounded-[2rem] border border-slate-200 shadow-sm sticky top-10">
+                  <h3 className="font-black text-lg mb-8 flex items-center gap-2 font-bold"><Plus size={20} className="text-indigo-500"/> 내역 추가</h3>
+                  <form onSubmit={addTransaction} className="space-y-5">
+                    <select value={financeForm.type} onChange={e => setFinanceForm({...financeForm, type: e.target.value})} className="w-full p-4 bg-slate-50 rounded-2xl border-0 text-sm focus:ring-2 focus:ring-indigo-500 outline-none font-bold">
+                      <option value="매출">매출 (+)</option>
+                      <option value="매입(사업자)">매입 - 일반 사업자 (-)</option>
+                      <option value="매입(프리랜서)">매입 - 프리랜서 3.3% (-)</option>
+                    </select>
+                    <input type="text" placeholder="거래처/항목명" value={financeForm.client} onChange={e => setFinanceForm({...financeForm, client: e.target.value})} className="w-full p-4 bg-slate-50 rounded-2xl border-0 text-sm focus:ring-2 focus:ring-indigo-500 outline-none" required />
+                    <input type="number" placeholder="공급가액(세전)" value={financeForm.supply} onChange={e => setFinanceForm({...financeForm, supply: e.target.value})} className="w-full p-4 bg-slate-50 rounded-2xl border-0 font-black text-xl focus:ring-2 focus:ring-indigo-500 outline-none" required />
+                    <button className="w-full py-4 bg-indigo-600 text-white rounded-2xl font-black text-sm shadow-xl hover:bg-indigo-700 transition-all">등록하기</button>
+                  </form>
+                </div>
+              </div>
+              <div className="lg:col-span-8 bg-white rounded-[2rem] border border-slate-200 shadow-sm overflow-hidden h-fit">
+                <table className="w-full text-left text-sm">
+                  <thead className="bg-slate-50 text-[10px] font-black text-slate-400 uppercase tracking-widest">
+                    <tr><th className="px-6 py-4">일자</th><th className="px-6 py-4">거래처/항목</th><th className="px-6 py-4 text-right">합계</th><th className="px-4 py-4 no-print"></th></tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-50">
+                    {[...transactions].reverse().map(t => (
+                      <tr key={t.id} className="hover:bg-slate-50 transition-colors group">
+                        <td className="px-6 py-5 text-[10px] text-slate-400 font-medium">{t.date}</td>
+                        <td className="px-6 py-5"><div className="font-bold text-slate-900">{t.client}</div><span className="text-[9px] font-black px-2 py-0.5 rounded-md bg-slate-100 text-slate-500 uppercase">{t.type}</span></td>
+                        <td className="px-6 py-5 text-right font-black text-slate-900 bg-slate-50/20">{t.total.toLocaleString()}원</td>
+                        <td className="px-4 py-5 text-center no-print"><button onClick={() => handleDeleteTransaction(t.id)} className="text-slate-200 hover:text-rose-600 transition-all opacity-0 group-hover:opacity-100"><Trash2 size={16}/></button></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+      </main>
+    </div>
+  );
+};
+
+const NavItem = ({ icon, label, active, onClick }) => (
+  <button onClick={onClick} className={`w-full flex items-center gap-4 px-5 py-4 rounded-2xl transition-all duration-300 font-bold text-[13.5px] ${
+    active ? 'bg-indigo-600 text-white shadow-xl shadow-indigo-600/30' : 'text-slate-500 hover:text-white hover:bg-slate-800'
+  }`}>{icon} <span className="tracking-tight">{label}</span></button>
+);
+
+const StatBox = ({ title, value, icon, color, highlight }) => (
+  <div className={`p-6 rounded-[2rem] border transition-all ${highlight ? 'bg-slate-900 text-white border-slate-800 shadow-xl' : 'bg-white border-slate-100 shadow-sm'}`}>
+    <div className="flex justify-between items-start mb-5">
+      <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">{title}</span>
+      <div className={`p-2.5 rounded-xl ${highlight ? 'bg-slate-800 text-indigo-400' : 'text-indigo-600 bg-indigo-50'}`}>{icon}</div>
+    </div>
+    <div className="text-2xl font-black tracking-tighter">{value.toLocaleString()}원</div>
+  </div>
+);
+
+export default App;
